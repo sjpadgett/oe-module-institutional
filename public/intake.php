@@ -18,6 +18,9 @@ require_once __DIR__ . '/_bootstrap.php';
 $pageTitle = xlt('Intake');
 require __DIR__ . '/../src/Core/Ui/partials/page_title.php';
 use OpenEMR\Modules\Institutional\Core\Repository\EpisodeRepository;
+use OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Repository\Hl7OutboundLogRepository;
+use OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Service\AdtNotificationService;
+use OpenEMR\Modules\Institutional\Operations\Submodule\Settings\Repository\SettingsRepository;
 use OpenEMR\Modules\Institutional\Shared\Submodule\Intake\Controller\IntakeController;
 use OpenEMR\Modules\Institutional\Shared\Submodule\Intake\Repository\EpisodeIntakeRepository;
 use OpenEMR\Modules\Institutional\Shared\Submodule\Intake\Repository\PatientRepository;
@@ -27,10 +30,14 @@ if (!$manifest->featureEnabled('intake')) {
     die(xlt("Institutional Intake is disabled by manifest"));
 }
 
-$facilityId = (int)($_GET['facility_id'] ?? ($GLOBALS['facility_default_id'] ?? 1));
-$userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : null;
+$facilityId = (int)$_oei_facilityId;
+$userId = $_oei_userId ?: null;
 
-$episodeRepo = new EpisodeRepository();
+// The notifier also checks the episode facility's hl7_enabled setting.
+$adtNotifier = $manifest->featureEnabled('hl7_adt')
+    ? new AdtNotificationService(new SettingsRepository(), new Hl7OutboundLogRepository())
+    : null;
+$episodeRepo = new EpisodeRepository($adtNotifier);
 $patientRepo = new PatientRepository();
 $intakeRepo = new EpisodeIntakeRepository($episodeRepo);
 $intakeService = new IntakeService($intakeRepo);
@@ -169,7 +176,7 @@ $href = institutional_bootstrap5_href($manifest);
             </div>
             <div class="col-12 col-md-8 d-flex align-items-center">
               <span class="text-muted small">
-                <?= xlt("This creates an ED episode, sets initial status WAITING, and redirects to the ED Board.") ?>
+                <?= xlt("This creates a native encounter and linked ED episode, sets initial status WAITING, and redirects to the ED Board.") ?>
               </span>
             </div>
           </div>

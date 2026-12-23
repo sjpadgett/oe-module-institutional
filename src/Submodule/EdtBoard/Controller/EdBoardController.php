@@ -75,7 +75,15 @@ final class EdBoardController
                 $esiRaw = trim((string)($_POST['acuity_esi']      ?? ''));
                 $esi    = is_numeric($esiRaw) ? (int)$esiRaw : null;
                 if ($pid > 0) {
-                    $this->episodes->createArrival($pid, $facilityId, $chief, $esi, $userId);
+                    try {
+                        $this->episodes->createArrival($pid, $facilityId, $chief, $esi, $userId);
+                    } catch (\Throwable $e) {
+                        // Record diagnostic location without logging patient data
+                        // or exception messages that may contain SQL parameters.
+                        error_log(sprintf('Institutional ED registration failed: %s at %s:%d',
+                            get_class($e), basename($e->getFile()), $e->getLine()));
+                        Flash::addError(xlt('Unable to register patient. Check permissions, facility and existing episodes.'));
+                    }
                 }
                 break;
 

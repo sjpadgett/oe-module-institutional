@@ -14,8 +14,46 @@
 
 namespace OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Repository;
 
+use OpenEMR\Common\Database\QueryUtils;
+
 final class Hl7OutboundLogRepository
 {
+    public function enqueue(int $episodeId, int $pid, int $facilityId, string $eventType,
+        string $transport, string $endpoint, string $message): void
+    {
+        QueryUtils::sqlStatementThrowException(
+            "INSERT INTO oei_hl7_outbound_log
+                (episode_id,pid,facility_id,event_type,transport_type,endpoint,message_body,status,
+                 queued_datetime,next_attempt_datetime,sent_datetime)
+             VALUES (?,?,?,?,?,?,?,'PENDING',NOW(),NOW(),NOW())",
+            [$episodeId,$pid,$facilityId,$eventType,$transport,$endpoint,$message], true
+        );
+    }
+
+    // Terminal failures only. Preserve original payload, lifetime attempts and last ACK.
+    public function requeue(int $facilityId, int $logId): bool
+    {
+        QueryUtils::sqlStatementThrowException(
+            "UPDATE oei_hl7_outbound_log SET status='PENDING',next_attempt_datetime=NOW()
+             WHERE id=? AND facility_id=? AND status IN ('ERROR','NACK')
+               AND queued_datetime IS NOT NULL AND message_body<>'' AND transport_type IN ('MLLP','HTTP')",
+            [$logId,$facilityId], true
+        );
+        return (int)QueryUtils::affectedRows() === 1;
+    }
+
+    public function queueCounts(int $facilityId): array
+    {
+        $out = ['pending'=>0,'sending'=>0,'retry'=>0];
+        foreach (QueryUtils::fetchRecordsNoLog(
+            "SELECT status,COUNT(*) AS c FROM oei_hl7_outbound_log
+             WHERE facility_id=? AND status IN ('PENDING','SENDING','RETRY') GROUP BY status",
+            [$facilityId]) as $row) {
+            $out[strtolower($row['status'])] = (int)$row['c'];
+        }
+        return $out;
+    }
+
     public function record(
         int     $episodeId,
         int     $pid,
@@ -50,7 +88,7 @@ final class Hl7OutboundLogRepository
         }
         $res = sqlStatement(
             "SELECT id, episode_id, pid, event_type, transport_type, endpoint,
-                    status, error_message, sent_datetime
+                    status, attempt_count, queued_datetime, last_attempt_datetime, next_attempt_datetime, ack_body, error_message, sent_datetime
              FROM oei_hl7_outbound_log
              WHERE facility_id = ?
              ORDER BY id DESC

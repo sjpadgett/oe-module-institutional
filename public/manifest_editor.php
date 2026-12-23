@@ -51,9 +51,9 @@ $writer        = new ManifestWriter($moduleRoot . '/manifest.json');
 $facilityProfiles = new FacilityProfileService();
 $facilityManifest = new FacilityManifestService(null, $moduleRoot);
 $userId        = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : 0;
-$facilityId    = $facilityProfiles->resolveFacilityId(isset($_GET['facility_id']) ? (int)$_GET['facility_id'] : (isset($_POST['facility_id']) ? (int)$_POST['facility_id'] : ($_oei_facilityId ?? 0)), $userId);
+$facilityId = (int)$_oei_facilityId;
 $facilityName  = $facilityProfiles->getDisplayName($facilityId);
-$oeFacilityList = $facilityProfiles->listOpenEmrFacilities(true);
+$oeFacilityList = $facilityProfiles->listAccessibleFacilities($_oei_userId);
 $href          = institutional_bootstrap5_href($manifest);
 $__bgClass     = ($_oei_theme ?? 'light') === 'dark' ? 'bg-dark' : 'bg-light';
 

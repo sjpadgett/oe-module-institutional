@@ -26,6 +26,7 @@ use OpenEMR\Modules\Institutional\Core\Service\AclGuard;
 use OpenEMR\Modules\Institutional\Core\Service\FacilityManifestService;
 use OpenEMR\Modules\Institutional\Core\Service\FacilityProfileService;
 use OpenEMR\Modules\Institutional\Operations\Submodule\Settings\Repository\SettingsRepository;
+use OpenEMR\Modules\Institutional\Operations\Submodule\Settings\Service\Hl7InterfaceSettings;
 
 if (!$manifest->featureEnabled('settings')) {
     die(xlt('Settings is disabled by manifest'));
@@ -36,11 +37,8 @@ AclGuard::requireAdmin();
 $repo = new SettingsRepository();
 $facilityProfiles = new FacilityProfileService($repo);
 $facilityManifest = new FacilityManifestService($repo, dirname(__DIR__));
-$userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : 0;
-$facilityId = $facilityProfiles->resolveFacilityId(
-    isset($_GET['facility_id']) ? (int)$_GET['facility_id'] : (isset($_POST['facility_id']) ? (int)$_POST['facility_id'] : 0),
-    $userId
-);
+$userId = (int)$_oei_userId;
+$facilityId = (int)$_oei_facilityId;
 
 function oei_json_response(array $payload, int $code = 200): void
 {
@@ -63,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === '
         oei_json_response(['ok' => false, 'error' => 'CSRF validation failed'], 400);
     }
 
-    $userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : null;
+    $userId = (int)$_oei_userId ?: null;
 
     $std = strtoupper(trim((string)($_POST['standard'] ?? '')));
     $level = (int)($_POST['level'] ?? 0);
@@ -91,7 +89,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === '
     }
     $theme = in_array($_POST['ui_theme'] ?? '', ['light', 'dark'], true)
         ? $_POST['ui_theme'] : 'light';
-    $userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : null;
+    $userId = (int)$_oei_userId ?: null;
     $repo->set($facilityId, 'ui_theme', $theme, $userId);
     oei_json_response(['ok' => true, 'theme' => $theme]);
 }
@@ -102,9 +100,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST['ajax_action'])) {
     if (!CsrfUtils::verifyCsrfToken($_POST['csrf_token_form'] ?? '', $session)) {
         die('CSRF validation failed');
     }
-    $userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : null;
+    $userId = (int)$_oei_userId ?: null;
     $keys = array_keys(SettingsRepository::defaults());
-    $values = [];
+    // An inactive transport's controls are omitted by the browser. Keep their
+    // existing values rather than clearing them or accepting forged stale data.
+    $transport = (string)($_POST['hl7_transport'] ?? $repo->get($facilityId, 'hl7_transport'));
+    if (!in_array($transport, ['MLLP','HTTP'], true)) {
+        http_response_code(400);
+        exit(xlt('Invalid HL7 transport.'));
+    }
+    if ($manifest->featureEnabled('hl7_adt') && $transport === 'HTTP' && isset($_POST['hl7_http_url'])) {
+        $url = trim((string)$_POST['hl7_http_url']);
+        if (($url !== '' || isset($_POST['hl7_enabled'])) &&
+            (!filter_var($url, FILTER_VALIDATE_URL) || !in_array(strtolower((string)parse_url($url, PHP_URL_SCHEME)), ['http','https'], true))) {
+            http_response_code(400);
+            exit(xlt('Enter a valid HTTP or HTTPS endpoint URL.'));
+        }
+    }
+    if (isset($_POST['hl7_assigning_authority_oid']) &&
+        !\OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Service\AdtSourceIdentity::validOid(trim((string)$_POST['hl7_assigning_authority_oid']))) {
+        http_response_code(400);
+        exit(xlt('Enter a valid assigning authority OID or leave it blank.'));
+    }
+    // Validate both independent interface sections before writing any facility settings.
+    try {
+        $stored=$repo->all($facilityId);
+        $interfaceValues=Hl7InterfaceSettings::collect('oru',$_POST,$stored)
+            + Hl7InterfaceSettings::collect('mdm',$_POST,$stored);
+    } catch (\InvalidArgumentException $e) {
+        http_response_code(400);
+        exit(text($e->getMessage()));
+    }
+    $values = $interfaceValues;
     $selectedContexts = [];
     foreach ((array)($_POST['facility_enabled_contexts'] ?? []) as $__ctxKey) {
         $__ctxKey = trim((string)$__ctxKey);
@@ -142,8 +169,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST['ajax_action'])) {
     ], $userId);
 
     foreach ($keys as $k) {
-        if (in_array($k, ['hl7_enabled'], true)) {
+        if (str_starts_with($k, 'hl7_oru_') || str_starts_with($k, 'hl7_mdm_')) { continue; } // validated above; do not overwrite independent settings
+        if (str_starts_with($k, 'hl7_') && ((!$manifest->featureEnabled('hl7_adt') && !in_array($k,['hl7_assigning_authority','hl7_assigning_authority_oid'],true)) ||
+            ($transport === 'MLLP' && in_array($k,['hl7_http_url','hl7_http_bearer'],true)) ||
+            ($transport === 'HTTP' && in_array($k,['hl7_mllp_host','hl7_mllp_port'],true)))) {
+            continue;
+        }
+        if ($k === 'hl7_event_codes' && isset($_POST['hl7_event_codes_present'])) {
+            $supported = ['A01','A02','A03','A04','A08','A14','A15','A16','A25','A26','A27'];
+            $values[$k] = implode(',', array_intersect($supported, (array)($_POST[$k] ?? [])));
+        } elseif ($k === 'hl7_event_codes') {
+            continue;
+        } elseif (in_array($k, ['hl7_enabled','hl7_include_ssn','hl7_include_race_ethnicity','hl7_include_diagnoses','hl7_include_insurance','hl7_include_contacts'], true)) {
             $values[$k] = isset($_POST[$k]) ? '1' : '0';
+        } elseif ($k === 'hl7_ack_accepted_codes' && array_key_exists($k, $_POST)) {
+            $codes = (string)$_POST[$k];
+            $values[$k] = in_array($codes, ['AA', 'CA', 'AA,CA'], true) ? $codes : 'AA,CA';
+        } elseif (in_array($k, ['hl7_mllp_connect_timeout', 'hl7_mllp_ack_timeout'], true) && array_key_exists($k, $_POST)) {
+            $limit = $k === 'hl7_mllp_connect_timeout' ? 120 : 300;
+            $values[$k] = (string)max(1, min($limit, (int)$_POST[$k]));
+        } elseif (in_array($k, ['hl7_max_attempts', 'hl7_retry_interval_seconds'], true) && array_key_exists($k, $_POST)) {
+            $limit = $k === 'hl7_max_attempts' ? 100 : 86400;
+            $values[$k] = (string)max(1, min($limit, (int)$_POST[$k]));
+        } elseif ($k === 'hl7_ack_validate_control_id' && array_key_exists($k, $_POST)) {
+            $values[$k] = $_POST[$k] === '0' ? '0' : '1';
         } elseif (in_array($k, ['institutional_enabled','facility_name','facility_operational_mode','facility_default_context','facility_home_page','facility_enabled_contexts_json'], true)) {
             continue;
         } elseif (array_key_exists($k, $_POST)) {
@@ -156,7 +205,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST['ajax_action'])) {
 
 $settings = $repo->all($facilityId);
 $profile = $facilityProfiles->getProfile($facilityId);
-$oeFacilityList = $facilityProfiles->listOpenEmrFacilities(true);
+$oeFacilityList = $facilityProfiles->listAccessibleFacilities($_oei_userId);
 $selectedFacility = $facilityProfiles->getOpenEmrFacility($facilityId);
 $facilityName = $facilityProfiles->getDisplayName($facilityId);
 $enabledContextsForSettings = $facilityProfiles->getEnabledContexts($facilityId);
@@ -216,8 +265,10 @@ if (ob_get_level() > 0) {
             <div class="d-flex gap-2">
                 <?php if ($manifest->featureEnabled('hl7_adt')) : ?>
                     <a class="btn btn-sm btn-outline-secondary"
-                        href="hl7_log.php?facility_id=<?= urlencode((string)$facilityId) ?>"><?= xlt('HL7 Log') ?></a>
+                        href="hl7_log.php?facility_id=<?= urlencode((string)$facilityId) ?>"><?= xlt('ADT Log') ?></a>
                 <?php endif; ?>
+                <a class="btn btn-sm btn-outline-secondary" href="hl7_oru_log.php?facility_id=<?= urlencode((string)$facilityId) ?>"><?= xlt('ORU Log') ?></a>
+                <a class="btn btn-sm btn-outline-secondary" href="hl7_mdm_log.php?facility_id=<?= urlencode((string)$facilityId) ?>"><?= xlt('MDM Log') ?></a>
                 <a class="btn btn-sm btn-outline-secondary"
                     href="facility_directory.php?facility_id=<?= urlencode((string)$facilityId) ?>"><?= xlt('Facility Directory') ?></a>
                 <a class="btn btn-sm btn-outline-secondary"
@@ -274,7 +325,7 @@ if (ob_get_level() > 0) {
             <div class="alert alert-success py-2"><?= xlt('Facility profile and settings saved.') ?></div>
         <?php endif; ?>
 
-        <form method="post" class="row g-0">
+        <form id="oei-settings-form" method="post" action="settings.php?facility_id=<?= (int)$facilityId ?>" class="row g-0">
             <input type="hidden" name="csrf_token_form" value="<?= htmlspecialchars($csrf) ?>">
             <input type="hidden" name="facility_id" value="<?= (int)$facilityId ?>">
 
@@ -559,6 +610,28 @@ if (ob_get_level() > 0) {
                 </div>
             </div>
 
+            <div class="col-12"><div class="card shadow-sm mb-4">
+                <div class="card-header fw-semibold"><?= xlt('Shared HL7 identifier settings') ?></div>
+                <div class="card-body"><div class="row g-3">
+                                <div class="col-12 col-md-6">
+                                    <label class="form-label"><?= xlt('Identifier Assigning Authority') ?></label>
+                                    <input type="text" name="hl7_assigning_authority" class="form-control font-monospace"
+                                        value="<?= htmlspecialchars((string)($settings['hl7_assigning_authority'] ?? '')) ?>"
+                                        placeholder="<?= xla('Native facility code or name') ?>">
+                                    <div class="form-text"><?= xlt('Use the same stable authority for all facilities sharing a patient and encounter identifier namespace.') ?></div>
+                                </div>
+
+                                <div class="col-12 col-md-6">
+                                    <label class="form-label"><?= xlt('Assigning Authority OID (optional)') ?></label>
+                                    <input type="text" name="hl7_assigning_authority_oid" class="form-control font-monospace"
+                                        value="<?= htmlspecialchars((string)($settings['hl7_assigning_authority_oid'] ?? '')) ?>"
+                                        placeholder="2.16.840...">
+                                    <div class="form-text"><?= xlt('Enter only a verified OID for the identifier namespace.') ?></div>
+                                </div>
+
+
+                </div></div>
+            </div></div>
             <!-- ── HL7 ADT Outbound ───────────────────────────────────────────── -->
             <?php if ($manifest->featureEnabled('hl7_adt')) : ?>
                 <div class="col-12">
@@ -575,8 +648,7 @@ if (ob_get_level() > 0) {
                                 <div class="col-12">
                                     <div class="form-check form-switch">
                                         <input class="form-check-input" type="checkbox" name="hl7_enabled" id="hl7_enabled"
-                                            value="1" <?= ($settings['hl7_enabled'] ?? '0') === '1' ? 'checked' : '' ?>
-                                            onchange="toggleHl7Fields()">
+                                            value="1" <?= ($settings['hl7_enabled'] ?? '0') === '1' ? 'checked' : '' ?>>
                                         <label class="form-check-label fw-semibold" for="hl7_enabled">
                                             <?= xlt('Enable HL7 ADT outbound messaging') ?>
                                         </label>
@@ -586,6 +658,28 @@ if (ob_get_level() > 0) {
                                     </div>
                                 </div>
 
+                                <div class="col-12">
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="hl7_include_ssn" id="hl7_include_ssn"
+                                            value="1" <?= ($settings['hl7_include_ssn'] ?? '0') === '1' ? 'checked' : '' ?>>
+                                        <label class="form-check-label" for="hl7_include_ssn"><?= xlt('Include complete SSN in ADT PID-19 (requires approved receiver profile)') ?></label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="hl7_include_race_ethnicity" id="hl7_include_race_ethnicity"
+                                            value="1" <?= ($settings['hl7_include_race_ethnicity'] ?? '0') === '1' ? 'checked' : '' ?>>
+                                        <label class="form-check-label" for="hl7_include_race_ethnicity"><?= xlt('Include mapped race and ethnicity in ADT (requires approved receiver profile)') ?></label>
+                                    </div>
+                                    <?php foreach (['hl7_include_diagnoses'=>'Include encounter diagnoses (DG1; receiver must accept local U diagnosis type)',
+                                        'hl7_include_insurance'=>'Include effective insurance (IN1; receiver must accept plan text without plan ID)',
+                                        'hl7_include_contacts'=>'Include emergency contacts (NK1)'] as $key=>$label): ?>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="<?= attr($key) ?>" id="<?= attr($key) ?>"
+                                            value="1" <?= ($settings[$key] ?? '0') === '1' ? 'checked' : '' ?>>
+                                        <label class="form-check-label" for="<?= attr($key) ?>"><?= xlt($label) ?></label>
+                                    </div>
+                                    <?php endforeach; ?>
+                                    <div class="form-text"><?= xlt('Off by default; ORU and MDM do not inherit these sensitive fields. Enable only for approved receiver profiles.') ?></div>
+                                </div>
                                 <div class="col-12 col-md-4">
                                     <label class="form-label fw-semibold"><?= xlt('Processing ID') ?></label>
                                     <select name="hl7_processing_id" class="form-select">
@@ -605,13 +699,13 @@ if (ob_get_level() > 0) {
 
                                 <div class="col-12 col-md-4"><!-- spacer --></div>
 
-                                <div id="mllpFields" class="col-12">
+                                <div id="mllpFields" class="col-12" <?= ($settings['hl7_transport'] ?? 'MLLP') === 'HTTP' ? 'style="display:none;"' : '' ?>>
                                     <div class="row g-3">
                                         <div class="col-12 col-md-8">
                                             <label class="form-label"><?= xlt('MLLP Host') ?></label>
                                             <input type="text" name="hl7_mllp_host" class="form-control font-monospace"
                                                 value="<?= htmlspecialchars((string)($settings['hl7_mllp_host'] ?? '127.0.0.1')) ?>"
-                                                placeholder="127.0.0.1">
+                                                placeholder="127.0.0.1" <?= ($settings['hl7_transport'] ?? 'MLLP') === 'HTTP' ? 'disabled' : '' ?>>
                                             <div class="form-text">
                                                 <?= xlt('Hostname or IP of your integration engine (Mirth Connect, Rhapsody, etc.)') ?>
                                             </div>
@@ -620,25 +714,82 @@ if (ob_get_level() > 0) {
                                             <label class="form-label"><?= xlt('MLLP Port') ?></label>
                                             <input type="number" name="hl7_mllp_port" class="form-control font-monospace"
                                                 value="<?= htmlspecialchars((string)($settings['hl7_mllp_port'] ?? '2575')) ?>"
-                                                placeholder="2575">
+                                                placeholder="2575" min="1" max="65535" <?= ($settings['hl7_transport'] ?? 'MLLP') === 'HTTP' ? 'disabled' : '' ?>>
                                         </div>
                                     </div>
                                 </div>
 
-                                <div id="httpFields" class="col-12" style="display:none;">
+                                <div class="col-12">
+                                    <label class="form-label" for="hl7_ack_validate_control_id"><?= xlt('MLLP ACK control ID validation') ?></label>
+                                    <select name="hl7_ack_validate_control_id" id="hl7_ack_validate_control_id" class="form-select">
+                                        <option value="1" <?= ($settings['hl7_ack_validate_control_id'] ?? '1') !== '0' ? 'selected' : '' ?>><?= xlt('Strict — require MSA-2 to match MSH-10') ?></option>
+                                        <option value="0" <?= ($settings['hl7_ack_validate_control_id'] ?? '1') === '0' ? 'selected' : '' ?>><?= xlt('Compatibility — ignore ACK control ID') ?></option>
+                                    </select>
+                                    <div class="form-text"><?= xlt('Use compatibility only for known nonconforming receivers. MLLP framing and an allowed positive MSA-1 code are still required. Applies to this facility only.') ?></div>
+                                </div>
+
+                                <div class="col-12 col-md-4">
+                                    <label class="form-label" for="hl7_ack_accepted_codes"><?= xlt('Accepted MLLP ACK codes') ?></label>
+                                    <select name="hl7_ack_accepted_codes" id="hl7_ack_accepted_codes" class="form-select">
+                                        <?php foreach (['AA,CA' => 'AA and CA', 'AA' => 'AA only', 'CA' => 'CA only'] as $codes => $label): ?>
+                                            <option value="<?= attr($codes) ?>" <?= ($settings['hl7_ack_accepted_codes'] ?? 'AA,CA') === $codes ? 'selected' : '' ?>><?= xlt($label) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                    <div class="form-text"><?= xlt('CA confirms commit acceptance, not application processing.') ?></div>
+                                </div>
+                                <div class="col-12 col-md-4">
+                                    <label class="form-label" for="hl7_mllp_connect_timeout"><?= xlt('MLLP connection timeout (seconds)') ?></label>
+                                    <input type="number" min="1" max="120" name="hl7_mllp_connect_timeout" id="hl7_mllp_connect_timeout" class="form-control"
+                                        value="<?= attr($settings['hl7_mllp_connect_timeout'] ?? '5') ?>" required>
+                                </div>
+                                <div class="col-12 col-md-4">
+                                    <label class="form-label" for="hl7_mllp_ack_timeout"><?= xlt('MLLP ACK timeout (seconds)') ?></label>
+                                    <input type="number" min="1" max="300" name="hl7_mllp_ack_timeout" id="hl7_mllp_ack_timeout" class="form-control"
+                                        value="<?= attr($settings['hl7_mllp_ack_timeout'] ?? '30') ?>" required>
+                                    <div class="form-text"><?= xlt('ACK timeout applies to the background worker, not the clinical request.') ?></div>
+                                </div>
+
+                                <div class="col-12 col-md-6">
+                                    <label class="form-label" for="hl7_max_attempts"><?= xlt('Maximum automatic delivery attempts') ?></label>
+                                    <input type="number" min="1" max="100" name="hl7_max_attempts" id="hl7_max_attempts" class="form-control"
+                                        value="<?= attr($settings['hl7_max_attempts'] ?? '5') ?>" required>
+                                </div>
+                                <div class="col-12 col-md-6">
+                                    <label class="form-label" for="hl7_retry_interval_seconds"><?= xlt('Retry interval (seconds)') ?></label>
+                                    <input type="number" min="1" max="86400" name="hl7_retry_interval_seconds" id="hl7_retry_interval_seconds" class="form-control"
+                                        value="<?= attr($settings['hl7_retry_interval_seconds'] ?? '60') ?>" required>
+                                    <div class="form-text"><?= xlt('Transport failures only; actual timing depends on the worker schedule. NACKs require operator review.') ?></div>
+                                </div>
+
+                                <div class="col-12">
+                                    <label class="form-label"><?= xlt('Enabled outbound ADT events') ?></label>
+                                    <input type="hidden" name="hl7_event_codes_present" value="1">
+                                    <div class="d-flex flex-wrap gap-3">
+                                    <?php foreach (['A01'=>'Admit','A02'=>'Transfer','A03'=>'Discharge','A04'=>'Register','A08'=>'Update','A14'=>'Pending admission','A15'=>'Pending transfer','A16'=>'Pending discharge','A25'=>'Cancel pending discharge','A26'=>'Cancel pending transfer','A27'=>'Cancel pending admission'] as $event=>$label): ?>
+                                        <label class="form-check-label">
+                                            <input type="checkbox" class="form-check-input" name="hl7_event_codes[]" value="<?= attr($event) ?>"
+                                                <?= in_array($event, explode(',', $settings['hl7_event_codes'] ?? 'A01,A02,A03,A04,A08'), true) ? 'checked' : '' ?>>
+                                            <?= text($event) ?> — <?= xlt($label) ?>
+                                        </label>
+                                    <?php endforeach; ?>
+                                    </div>
+                                    <div class="form-text"><?= xlt('Enable pending events only after agreeing on event semantics and destination identifiers with the receiver.') ?></div>
+                                </div>
+
+                                <div id="httpFields" class="col-12" <?= ($settings['hl7_transport'] ?? 'MLLP') !== 'HTTP' ? 'style="display:none;"' : '' ?>>
                                     <div class="row g-3">
                                         <div class="col-12">
                                             <label class="form-label"><?= xlt('HTTP Endpoint URL') ?></label>
                                             <input type="url" name="hl7_http_url" class="form-control font-monospace"
                                                 value="<?= htmlspecialchars((string)($settings['hl7_http_url'] ?? '')) ?>"
-                                                placeholder="https://mirth.example.com/hl7">
+                                                placeholder="https://mirth.example.com/hl7" <?= ($settings['hl7_transport'] ?? 'MLLP') !== 'HTTP' ? 'disabled' : '' ?>>
                                         </div>
                                         <div class="col-12 col-md-6">
                                             <label class="form-label"><?= xlt('HTTP Bearer Token') ?>
                                                 <span class="text-muted fw-normal small">(optional)</span></label>
                                             <input type="password" name="hl7_http_bearer" class="form-control font-monospace"
                                                 value="<?= htmlspecialchars((string)($settings['hl7_http_bearer'] ?? '')) ?>"
-                                                autocomplete="off">
+                                                autocomplete="off" <?= ($settings['hl7_transport'] ?? 'MLLP') !== 'HTTP' ? 'disabled' : '' ?>>
                                         </div>
                                     </div>
                                 </div>
@@ -655,8 +806,9 @@ if (ob_get_level() > 0) {
                                     <label class="form-label"><?= xlt('Sending Facility') ?>
                                         <span class="text-muted fw-normal small">(MSH.4)</span></label>
                                     <input type="text" name="hl7_sending_facility" class="form-control font-monospace"
-                                        value="<?= htmlspecialchars((string)($settings['hl7_sending_facility'] ?? 'OPENEMR')) ?>"
-                                        placeholder="OPENEMR">
+                                        value="<?= htmlspecialchars((string)($settings['hl7_sending_facility'] ?? '')) ?>"
+                                        placeholder="<?= xla('Native facility code or name') ?>">
+                                    <div class="form-text"><?= xlt('Leave blank to use the native facility code or name. Existing explicit sender values are preserved.') ?></div>
                                 </div>
 
                                 <div class="col-12 col-md-6">
@@ -680,6 +832,7 @@ if (ob_get_level() > 0) {
                     </div>
                 </div>
             <?php endif; // hl7_adt ?>
+            <?php require __DIR__ . '/../src/Core/Ui/partials/hl7_interface_settings.php'; ?>
 
             <!-- ── Appearance ────────────────────────────────────────────────────── -->
             <div class="col-12">
@@ -974,7 +1127,7 @@ if (ob_get_level() > 0) {
             <?php endif; // ip_board ?>
 
             <div class="col-12">
-                <button class="btn btn-primary px-4"><?= xlt('Save Settings') ?></button>
+                <button type="submit" form="oei-settings-form" class="btn btn-primary px-4"><?= xlt('Save Settings') ?></button>
             </div>
 
         </form>
@@ -982,9 +1135,26 @@ if (ob_get_level() > 0) {
 
     <script>
         function toggleTransport(val) {
-            document.getElementById('mllpFields').style.display = (val === 'MLLP') ? '' : 'none';
-            document.getElementById('httpFields').style.display = (val === 'HTTP') ? '' : 'none';
+            for (const [id, active] of [['mllpFields', val === 'MLLP'], ['httpFields', val === 'HTTP']]) {
+                const panel = document.getElementById(id);
+                if (!panel) continue;
+                panel.style.display = active ? '' : 'none';
+                panel.querySelectorAll('input, select, textarea').forEach(control => {
+                    control.disabled = !active;
+                });
+            }
         }
+
+        document.querySelectorAll('[data-hl7-family]').forEach(card => {
+            const select = card.querySelector('[data-hl7-transport-select]');
+            const sync = () => card.querySelectorAll('[data-hl7-transport]').forEach(panel => {
+                const active = panel.dataset.hl7Transport === select.value;
+                panel.hidden = !active;
+                panel.querySelectorAll('input, select, textarea').forEach(control => control.disabled = !active);
+            });
+            select.addEventListener('change', sync);
+            sync();
+        });
 
         (function () {
             var sel = document.querySelector('[name="hl7_transport"]');

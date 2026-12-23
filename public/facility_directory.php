@@ -28,7 +28,7 @@ if (!$manifest->featureEnabled('facility_directory')) {
 
 $userId = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : 0;
 $facilityProfiles = new FacilityProfileService();
-$facilityId = $facilityProfiles->resolveFacilityId(isset($_GET['facility_id']) ? (int)$_GET['facility_id'] : (isset($_POST['facility_id']) ? (int)$_POST['facility_id'] : 0), $userId);
+$facilityId = (int)$_oei_facilityId;
 $repo = new FacilityDirectoryRepository();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -58,9 +58,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $csrf = CsrfUtils::collectCsrfToken(session:SessionWrapperFactory::getInstance()->getActiveSession());
 $rows = $repo->listActive($facilityId);
-$internalFacilities = $facilityProfiles->listOpenEmrFacilities(true);
+$internalFacilities = $facilityProfiles->listAccessibleFacilities($_oei_userId);
 $institutionalFacilities = [];
 foreach ($facilityProfiles->listInstitutionalFacilities() as $__facility) {
+    if (!$facilityProfiles->canUseFacility((int)$__facility['id'],$_oei_userId)) { continue; }
     $institutionalFacilities[(int)$__facility['id']] = $__facility;
 }
 $href = institutional_bootstrap5_href($manifest);

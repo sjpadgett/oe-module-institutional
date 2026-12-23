@@ -14,6 +14,8 @@
 
 require_once __DIR__ . '/_bootstrap.php';
 
+use OpenEMR\Common\Csrf\CsrfUtils;
+use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Modules\Institutional\Core\Service\AclGuard;
 use OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Repository\Hl7OutboundLogRepository;
 use OpenEMR\Modules\Institutional\Operations\Submodule\Settings\Repository\SettingsRepository;
@@ -24,14 +26,32 @@ if (!$manifest->featureEnabled('hl7_adt')) {
     die(xlt('HL7 ADT is disabled by manifest'));
 }
 
-$facilityId = (int)($_GET['facility_id'] ?? ($GLOBALS['facility_default_id'] ?? 1));
+$facilityId = (int)$_oei_facilityId;
 $logRepo    = new Hl7OutboundLogRepository();
 $settings   = new SettingsRepository();
+
+$session = SessionWrapperFactory::getInstance()->getActiveSession();
+$csrf = CsrfUtils::collectCsrfToken(session:$session);
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!CsrfUtils::verifyCsrfToken($_POST['csrf_token_form'] ?? '', $session)) {
+        http_response_code(403);
+        exit('CSRF validation failed');
+    }
+    if (($_POST['action'] ?? '') === 'retry') {
+        $queued = $logRepo->requeue($facilityId, (int)($_POST['log_id'] ?? 0));
+        header('Location: hl7_log.php?facility_id=' . $facilityId . '&retry_result=' . ($queued ? 'queued' : 'unchanged'));
+        exit;
+    }
+}
 
 // Raw message view (AJAX / modal)
 if (isset($_GET['raw']) && is_numeric($_GET['raw'])) {
     AclGuard::requireAdmin();
     $detail = $logRepo->getDetail((int)$_GET['raw']);
+    if (!$detail || (int)$detail['facility_id'] !== $facilityId) {
+        http_response_code(404);
+        exit;
+    }
     header('Content-Type: text/plain; charset=utf-8');
     // Replace HL7 CR segments with visible line breaks for readability
     echo str_replace("\r", "\n", (string)($detail['message_body'] ?? ''));
@@ -40,6 +60,7 @@ if (isset($_GET['raw']) && is_numeric($_GET['raw'])) {
 
 $rows    = $logRepo->listRecent($facilityId, 200);
 $summary = $logRepo->summary24h($facilityId);
+$queueCounts = $logRepo->queueCounts($facilityId);
 $_hlPids = array_values(array_unique(array_filter(array_map(fn($r)=>(int)($r['pid']??0), $rows??[]))));
 $_hlPatientNames = oei_patient_names($_hlPids);
 $href    = institutional_bootstrap5_href($manifest);
@@ -80,6 +101,9 @@ $hlEndpoint  = $hlTransport === 'HTTP'
     </div>
   </div>
 
+  <?php if (isset($_GET['retry_result'])): ?>
+    <div class="alert alert-info"><?= ($_GET['retry_result'] === 'queued') ? xlt('Message queued for background delivery.') : xlt('Message not eligible for retry.') ?></div>
+  <?php endif; ?>
   <!-- Status bar -->
   <div class="row g-2 mb-3">
     <div class="col-auto">
@@ -116,6 +140,15 @@ $hlEndpoint  = $hlTransport === 'HTTP'
     </div>
   </div>
 
+  <div class="row g-2 mb-3">
+    <?php foreach (['pending'=>'Pending','sending'=>'Sending','retry'=>'Retry waiting'] as $key=>$label): ?>
+      <div class="col-auto"><div class="card px-3 py-2 text-center">
+        <div class="fw-bold"><?= $queueCounts[$key] ?></div>
+        <div class="small text-muted"><?= xlt($label) ?></div>
+      </div></div>
+    <?php endforeach; ?>
+  </div>
+
   <!-- Log table -->
   <div class="card shadow-sm">
     <div class="card-header d-flex align-items-center justify-content-between">
@@ -134,6 +167,9 @@ $hlEndpoint  = $hlTransport === 'HTTP'
             <th><?= xlt('Transport') ?></th>
             <th><?= xlt('Endpoint') ?></th>
             <th><?= xlt('Status') ?></th>
+            <th><?= xlt('ACK') ?></th>
+            <th><?= xlt('Attempts') ?></th>
+            <th><?= xlt('Next attempt') ?></th>
             <th><?= xlt('Error') ?></th>
             <th></th>
           </tr>
@@ -141,7 +177,11 @@ $hlEndpoint  = $hlTransport === 'HTTP'
         <tbody>
         <?php foreach ($rows as $r):
             $st = strtolower((string)($r['status'] ?? ''));
-            $badgeCls = match ($st) { 'sent' => 'badge-sent', 'nack' => 'badge-nack', default => 'badge-error' };
+            $ackCode = '';
+            if (preg_match('/(?:^|\r)MSA\|([A-Z]{2})(?:\||\r|$)/', (string)($r['ack_body'] ?? ''), $match)) {
+                $ackCode = $match[1];
+            }
+            $badgeCls = match ($st) { 'sent' => 'badge-sent', 'nack' => 'badge-nack', 'pending','sending','retry' => 'text-bg-secondary', default => 'badge-error' };
             ?>
           <tr>
             <td class="text-nowrap small"><?= htmlspecialchars((string)$r['sent_datetime']) ?></td>
@@ -151,17 +191,28 @@ $hlEndpoint  = $hlTransport === 'HTTP'
             <td class="small"><?= htmlspecialchars((string)$r['transport_type']) ?></td>
             <td class="small text-muted text-truncate" style="max-width:180px;"><?= htmlspecialchars((string)$r['endpoint']) ?></td>
             <td><span class="badge <?= $badgeCls ?>"><?= htmlspecialchars(strtoupper($st)) ?></span></td>
+            <td><code><?= htmlspecialchars($ackCode ?: '—') ?></code></td>
+            <td><?= empty($r['queued_datetime']) ? '—' : (int)$r['attempt_count'] ?></td>
+            <td class="small"><?= htmlspecialchars((string)($r['next_attempt_datetime'] ?? '—')) ?></td>
             <td class="small text-danger text-truncate" style="max-width:200px;">
               <?= htmlspecialchars((string)($r['error_message'] ?? '')) ?>
             </td>
             <td>
               <button class="btn btn-sm btn-outline-secondary"
                       onclick="showRaw(<?= (int)$r['id'] ?>, <?= urlencode((string)$facilityId) ?>)"><?= xlt('Raw') ?></button>
+              <?php if (in_array($st,['error','nack'],true) && !empty($r['queued_datetime'])): ?>
+                <form method="post" action="hl7_log.php?facility_id=<?= $facilityId ?>" class="d-inline">
+                  <input type="hidden" name="csrf_token_form" value="<?= attr($csrf) ?>">
+                  <input type="hidden" name="action" value="retry">
+                  <input type="hidden" name="log_id" value="<?= (int)$r['id'] ?>">
+                  <button class="btn btn-sm btn-outline-warning" onclick="return confirm('<?= xla('Retry original message? It may already have been received, and newer events may have been delivered.') ?>');"><?= xlt('Retry') ?></button>
+                </form>
+              <?php endif; ?>
             </td>
           </tr>
         <?php endforeach; ?>
         <?php if (empty($rows)): ?>
-          <tr><td colspan="9" class="text-center text-muted py-4"><?= xlt('No messages sent yet') ?></td></tr>
+          <tr><td colspan="12" class="text-center text-muted py-4"><?= xlt('No outbound messages yet') ?></td></tr>
         <?php endif; ?>
         </tbody>
       </table>

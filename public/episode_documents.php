@@ -25,8 +25,10 @@ if (!$manifest->featureEnabled('episode_documents')) {
     die(xlt('Episode Documents is disabled by manifest'));
 }
 
-$facilityId = (int)($_GET['facility_id'] ?? ($GLOBALS['facility_default_id'] ?? 1));
+\OpenEMR\Modules\Institutional\Core\Service\AclGuard::requireSection('patients','docs');
+$facilityId = (int)$_oei_facilityId;
 $episodeId  = (int)($_GET['episode_id'] ?? 0);
+if ($episodeId > 0) { \OpenEMR\Modules\Institutional\Core\Service\FacilityRequestScope::requireEpisode($facilityId, $episodeId); }
 $userId     = isset($_SESSION['authUserID']) ? (int)$_SESSION['authUserID'] : null;
 
 // Load episode list for sidebar

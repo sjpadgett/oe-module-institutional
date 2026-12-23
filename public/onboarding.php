@@ -36,13 +36,16 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/_bootstrap.php';
 
+use OpenEMR\Common\Database\QueryUtils;
 use OpenEMR\Modules\Institutional\Core\Service\AclGuard;
+use OpenEMR\Modules\Institutional\Core\Service\DiagnosisTerminologyReadiness;
+use OpenEMR\Modules\Institutional\Core\Service\LaboratoryReadiness;
 use OpenEMR\Modules\Institutional\Manifest\ManifestWriter;
 use OpenEMR\Modules\Institutional\Operations\Submodule\Settings\Repository\SettingsRepository;
 
 AclGuard::requireAdmin();
 
-$facilityId  = $_oei_facilityId ?? 1;
+$facilityId = (int)$_oei_facilityId;
 $moduleRoot  = dirname(__DIR__);
 $manifestPath= $moduleRoot . '/manifest.json';
 $href        = institutional_bootstrap5_href($manifest);
@@ -53,13 +56,13 @@ $writer      = new ManifestWriter($manifestPath);
 
 // ── Check runner ──────────────────────────────────────────────────────────────
 
-/** @var array<int,array{group:string,label:string,status:string,detail:string,action:string}> */
+/** @var array<int,array{group:string,label:string,status:string,detail:string,action:string,documentationUrl:string}> */
 $checks = [];
 
 /** @param 'PASS'|'WARN'|'FAIL' $status */
-function obc(string $group, string $label, string $status, string $detail, string $action = ''): void {
+function obc(string $group, string $label, string $status, string $detail, string $action = '', string $documentationUrl = ''): void {
     global $checks;
-    $checks[] = compact('group', 'label', 'status', 'detail', 'action');
+    $checks[] = compact('group', 'label', 'status', 'detail', 'action', 'documentationUrl');
 }
 
 function ob_count(string $sql, array $params = []): int {
@@ -161,6 +164,36 @@ if ($manifest->featureEnabled('al_fall_risk')) {
         'al_fall_risk feature is enabled in manifest.');
 }
 
+// MDM is independent of ADT and ORU.
+if (($settings['hl7_mdm_enabled'] ?? '0') === '1') {
+    $mdmStart = trim((string)($settings['hl7_mdm_start_date'] ?? ''));
+    $mdmTransport = $settings['hl7_mdm_transport'] ?? 'MLLP';
+    $mdmConfigured = $mdmStart !== '' && trim((string)($settings['hl7_mdm_note_types'] ?? '')) !== ''
+        && ($mdmTransport === 'MLLP' ? !empty($settings['hl7_mdm_mllp_host']) && !empty($settings['hl7_mdm_mllp_port'])
+        : $mdmTransport === 'HTTP' && filter_var($settings['hl7_mdm_http_url'] ?? '', FILTER_VALIDATE_URL));
+    $mdmTable = ob_count("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='oei_hl7_mdm_outbound_log'");
+    obc('Configuration', xl('HL7 MDM outbound'), $mdmConfigured && $mdmTable === 1 ? 'PASS' : 'WARN',
+        $mdmConfigured && $mdmTable === 1 ? xl('MDM export start date, note allowlist and routing configured.') : xl('MDM requires a queue schema, start date, note allowlist and endpoint.'),
+        $mdmConfigured && $mdmTable === 1 ? '' : xl('Review MDM Settings and apply the MDM schema migration.'));
+} else {
+    obc('Configuration', xl('HL7 MDM outbound'), 'PASS', xl('Disabled by default; no clinical notes are exported.'));
+}
+
+// ORU is independent of ADT.
+if (($settings['hl7_oru_enabled'] ?? '0') === '1') {
+    $oruStart = trim((string)($settings['hl7_oru_start_date'] ?? ''));
+    $oruTransport = $settings['hl7_oru_transport'] ?? 'MLLP';
+    $oruConfigured = $oruStart !== '' && ($oruTransport === 'MLLP'
+        ? !empty($settings['hl7_oru_mllp_host']) && !empty($settings['hl7_oru_mllp_port'])
+        : $oruTransport === 'HTTP' && filter_var($settings['hl7_oru_http_url'] ?? '', FILTER_VALIDATE_URL));
+    $oruTable = ob_count("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='oei_hl7_oru_outbound_log'");
+    obc('Configuration', xl('HL7 ORU outbound'), $oruConfigured && $oruTable === 1 ? 'PASS' : 'WARN',
+        $oruConfigured && $oruTable === 1 ? xl('ORU export start date and independent routing configured.') : xl('ORU requires the queue schema, start date and endpoint.'),
+        $oruConfigured && $oruTable === 1 ? '' : xl('Review ORU Settings and apply the ORU schema migration.'));
+} else {
+    obc('Configuration', xl('HL7 ORU outbound'), 'PASS', xl('Disabled by default; no laboratory reports are exported.'));
+}
+
 // HL7
 $hl7Enabled = ($settings['hl7_enabled'] ?? '0') === '1';
 if (!$hl7Enabled) {
@@ -172,6 +205,15 @@ if (!$hl7Enabled) {
         ? ($settings['hl7_mllp_host'] ?? '') . ':' . ($settings['hl7_mllp_port'] ?? '2575')
         : ($settings['hl7_http_url'] ?? '');
     $procId    = (string)($settings['hl7_processing_id'] ?? 'T');
+    try {
+        $nativeIdentity = sqlQuery("SELECT facility_code, name FROM facility WHERE id = ? LIMIT 1", [$facilityId]) ?: [];
+        $identity = \OpenEMR\Modules\Institutional\Operations\Submodule\Hl7Adt\Service\AdtSourceIdentity::resolve($settings, $nativeIdentity);
+        obc('Configuration', xl('HL7 assigning authority'), $identity['fallback'] ? 'WARN' : 'PASS',
+            xl('Resolved identifier namespace:') . ' ' . $identity['authority'],
+            $identity['fallback'] ? xl('Configure a stable identifier authority in HL7 Settings.') : '');
+    } catch (\Throwable) {
+        obc('Configuration', xl('HL7 assigning authority'), 'WARN', xl('Unable to resolve HL7 identifier authority.'), xl('Review facility and HL7 identifier settings.'));
+    }
 
     if ($endpoint === ':2575' || $endpoint === '') {
         obc('Configuration', 'HL7 ADT outbound', 'WARN',
@@ -256,6 +298,75 @@ if ($manifest->featureEnabled('context_manager')) {
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. CLINICAL DATA READINESS
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ICD-10-CM is installed and configured at the OpenEMR site level, not per facility.
+$diagnosisState = DiagnosisTerminologyReadiness::check(QueryUtils::fetchRecordsNoLog(...));
+$diagnosisLabel = xl('ICD-10-CM diagnosis terminology');
+$diagnosisDocs = 'https://www.open-emr.org/wiki/index.php/Import_Standard_Tables#Import/Upgrade_and_activate_ICD10';
+$importAction = xl('Open Admin > Coding > External Data Loads > ICD10 and follow the native import instructions. Review Code Types afterward.');
+$configAction = xl('For imported ICD-10-CM, review Admin > Forms > Lists > Code Types: ICD10 should be active, marked as a diagnosis type, and External set to ICD10 Diagnosis.');
+switch ($diagnosisState) {
+    case DiagnosisTerminologyReadiness::READY:
+        obc('Clinical Data', $diagnosisLabel, 'PASS',
+            xl('Active ICD-10-CM diagnosis codes valid for coding are available and the external diagnosis code type is enabled.'));
+        break;
+    case DiagnosisTerminologyReadiness::MISSING_TABLE:
+        obc('Clinical Data', $diagnosisLabel, 'WARN',
+            xl('Required native OpenEMR terminology tables were not found. Diagnosis lookup may be unavailable.'),
+            xl('Verify the OpenEMR installation or upgrade before importing ICD-10-CM.'), $diagnosisDocs);
+        break;
+    case DiagnosisTerminologyReadiness::NO_CODES:
+        obc('Clinical Data', $diagnosisLabel, 'WARN',
+            xl('No active ICD-10-CM diagnosis codes valid for coding were found in the native external terminology table.'),
+            $importAction, $diagnosisDocs);
+        break;
+    case DiagnosisTerminologyReadiness::DISABLED:
+        obc('Clinical Data', $diagnosisLabel, 'WARN',
+            xl('Imported ICD-10-CM codes exist, but the ICD10 code type is missing or inactive.'),
+            $configAction, $diagnosisDocs);
+        break;
+    case DiagnosisTerminologyReadiness::MISCONFIGURED:
+        obc('Clinical Data', $diagnosisLabel, 'WARN',
+            xl('Imported ICD-10-CM codes exist, but the ICD10 code type is not configured for external diagnosis lookup. A local custom code set may be intentional.'),
+            $configAction, $diagnosisDocs);
+        break;
+    default:
+        obc('Clinical Data', $diagnosisLabel, 'WARN',
+            xl('Could not verify native ICD-10-CM terminology readiness.'),
+            xl('Review the OpenEMR database and terminology configuration.'), $diagnosisDocs);
+        break;
+}
+
+// Native laboratory configuration is site-wide. An on-site laboratory
+// is optional; all missing configuration checks are advisory.
+$lab = LaboratoryReadiness::check(QueryUtils::fetchRecordsNoLog(...));
+$labDocs = 'https://www.open-emr.org/wiki/index.php/Procedures_Module_Configuration_for_Manual_Result_Entry';
+$labLabels = [xl('Laboratory provider'), xl('Laboratory order catalog'), xl('Discrete laboratory results')];
+if ($lab === null) {
+    foreach ($labLabels as $labLabel) {
+        obc('Clinical Data', $labLabel, 'WARN',
+            xl('Could not verify native laboratory configuration.'),
+            xl('Review the OpenEMR installation and procedure configuration.'), $labDocs);
+    }
+} else {
+    obc('Clinical Data', $labLabels[0], $lab['providers'] > 0 ? 'PASS' : 'WARN',
+        $lab['providers'] > 0
+            ? xl('Active procedure providers linked to lab service organizations are available.')
+            : xl('No active procedure provider linked to an active Lab Service address book entry was found.'),
+        $lab['providers'] > 0 ? '' : xl('If laboratory ordering is needed, add a Lab Service in the Address Book and register it in Procedures > Providers.'),
+        $lab['providers'] > 0 ? '' : $labDocs);
+    obc('Clinical Data', $labLabels[1], $lab['orders'] > 0 ? 'PASS' : 'WARN',
+        $lab['orders'] > 0
+            ? xl('Active laboratory order definitions are available.') . ' (' . $lab['orders'] . ')'
+            : xl('No active laboratory order definitions linked to an active Lab Service provider were found.'),
+        $lab['orders'] > 0 ? '' : xl('Configure Group and Procedure Order entries in Procedures > Configuration and select the laboratory provider.'),
+        $lab['orders'] > 0 ? '' : $labDocs);
+    $resultsReady = $lab['orders'] > 0 && $lab['withResults'] === $lab['orders'];
+    obc('Clinical Data', $labLabels[2], $resultsReady ? 'PASS' : 'WARN',
+        xl('Laboratory orders with at least one active, coded discrete result definition:') . ' ' . $lab['withResults'] . '/' . $lab['orders'],
+        $resultsReady ? '' : xl('For manual result entry, configure discrete results beneath each applicable laboratory order. External or narrative-only workflows may intentionally omit them.'),
+        $resultsReady ? '' : $labDocs);
+}
 
 // Episodes
 $epTotal = ob_count("SELECT COUNT(*) FROM oei_episode WHERE facility_id=?", [$facilityId]);
@@ -569,6 +680,11 @@ function ob_icon(string $status): string {
           <?php endif; ?>
             <?php if ($chk['action'] !== ''): ?>
           <div class="check-action mt-1">→ <?= htmlspecialchars($chk['action']) ?></div>
+          <?php endif; ?>
+            <?php if ($chk['documentationUrl'] !== ''): ?>
+          <div class="check-action mt-1">
+            <a href="<?= htmlspecialchars($chk['documentationUrl'], ENT_QUOTES, 'UTF-8') ?>" target="_blank" rel="noopener noreferrer"><?= $chk['documentationUrl'] === $diagnosisDocs ? xlt('OpenEMR terminology import documentation') : xlt('OpenEMR laboratory setup documentation') ?></a>
+          </div>
           <?php endif; ?>
         </div>
       </div>
